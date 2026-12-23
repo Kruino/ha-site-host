@@ -1,5 +1,5 @@
 name: "Site Host"
-version: "1.1.0"
+version: "1.2.0"
 slug: "site_host"
 description: "Host an ASP.NET API + frontend website with a PostgreSQL database. Upload new versions from the Home Assistant UI."
 url: "https://github.com/Kruino/ha-site-host"

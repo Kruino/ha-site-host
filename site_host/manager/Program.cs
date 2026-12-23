@@ -81,10 +81,34 @@ app.MapPost("/api/restart", async (SiteRunner runner) => await Act(runner.Restar
 app.MapPost("/api/stop", async (SiteRunner runner) => await Act(runner.StopSiteAsync, runner.Status));
 app.MapPost("/api/rollback", async (SiteRunner runner) => await Act(runner.RollbackAsync, runner.Status));
 
+app.MapGet("/api/settings", (SiteRunner runner) => new { keys = runner.SettingKeys() });
+app.MapPost("/api/settings", async (SettingsRequest req, SiteRunner runner) =>
+    await Act(() => runner.SaveSettingsAsync(req.Text ?? "", req.Remove), () => new { keys = runner.SettingKeys() }));
+
+app.MapGet("/api/database/export", async (SiteRunner runner) =>
+{
+    try
+    {
+        var path = await runner.ExportDatabaseAsync();
+        var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None, 81920, FileOptions.DeleteOnClose);
+        return Results.File(stream, "application/sql", $"site-{DateTime.Now:yyyyMMdd-HHmmss}.sql");
+    }
+    catch (SiteException e) { return Results.BadRequest(new { error = e.Message }); }
+});
+app.MapPost("/api/database/import", async (IFormFile? file, SiteRunner runner) =>
+{
+    if (file is null || file.Length == 0)
+        return Results.BadRequest(new { error = "No file was uploaded." });
+    await using var stream = file.OpenReadStream();
+    return await Act(() => runner.ImportDatabaseAsync(stream), runner.Status);
+}).DisableAntiforgery();
+
 app.MapGet("/api/cloudflare", (Cloudflare cf) => cf.Status());
 app.MapPost("/api/cloudflare/login", async (Cloudflare cf) => await Act(cf.BeginLoginAsync, cf.Status));
 app.MapPost("/api/cloudflare/hostname", async (HostnameRequest req, Cloudflare cf) =>
-    await Act(() => cf.SetHostnameAsync(req.Hostname ?? "", req.Overwrite), cf.Status));
+    await Act(() => cf.AddHostnameAsync(req.Hostname ?? "", req.Overwrite), cf.Status));
+app.MapPost("/api/cloudflare/hostname/remove", async (HostnameRequest req, Cloudflare cf) =>
+    await Act(() => cf.RemoveHostnameAsync(req.Hostname ?? ""), cf.Status));
 app.MapPost("/api/cloudflare/disconnect", async (Cloudflare cf) => await Act(cf.DisconnectAsync, cf.Status));
 
 app.Run();
@@ -105,6 +129,7 @@ static async Task<IResult> Act(Func<Task> action, Func<object> status)
 class SiteException(string message) : Exception(message);
 
 record HostnameRequest(string? Hostname, bool Overwrite);
+record SettingsRequest(string? Text, string? Remove);
 
 /// <summary>Stores the uploaded site under /data and keeps it running as a child process.</summary>
 class SiteRunner : IHostedService
@@ -114,7 +139,11 @@ class SiteRunner : IHostedService
     const int MaxLogLines = 400;
     const int MaxQuickCrashes = 5;
 
-    readonly string _sites, _current, _previous, _appData;
+    static readonly Regex SettingKeyPattern = new("^[A-Za-z_][A-Za-z0-9_]*$", RegexOptions.Compiled);
+    // The host decides these; a setting must not move the site off its port.
+    static readonly string[] ReservedSettings = ["ASPNETCORE_HTTP_PORTS", "ASPNETCORE_HTTPS_PORTS", "ASPNETCORE_URLS", "DATA_DIR"];
+
+    readonly string _sites, _current, _previous, _appData, _settingsPath, _tmp;
     readonly int _port;
     readonly SemaphoreSlim _gate = new(1, 1);
     readonly ConcurrentQueue<string> _log = new();
@@ -133,6 +162,8 @@ class SiteRunner : IHostedService
         _current = Path.Combine(_sites, "current");
         _previous = Path.Combine(_sites, "previous");
         _appData = Path.Combine(root, "appdata");
+        _settingsPath = Path.Combine(root, "settings.json");
+        _tmp = Path.Combine(root, "tmp");
         _port = int.Parse(Environment.GetEnvironmentVariable("SITE_PORT") ?? "8080");
         _postgres = new Postgres(Path.Combine(root, "postgres"), Log);
     }
@@ -141,6 +172,8 @@ class SiteRunner : IHostedService
     {
         Directory.CreateDirectory(_sites);
         Directory.CreateDirectory(_appData);
+        if (Directory.Exists(_tmp)) Directory.Delete(_tmp, true);
+        Directory.CreateDirectory(_tmp);
         foreach (var leftover in Directory.GetDirectories(_sites, "incoming-*"))
             Directory.Delete(leftover, true);
 
@@ -250,6 +283,102 @@ class SiteRunner : IHostedService
         }
     }
 
+    // ---- settings: environment variables handed to the site (secrets, options) ----
+
+    Dictionary<string, string> LoadSettings()
+    {
+        try
+        {
+            return File.Exists(_settingsPath)
+                ? JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(_settingsPath)) ?? []
+                : [];
+        }
+        catch (JsonException)
+        {
+            Log("The saved settings are unreadable and were ignored.");
+            return [];
+        }
+    }
+
+    /// <summary>Only the names: values are write-only and never leave the app.</summary>
+    public string[] SettingKeys() => [.. LoadSettings().Keys.Order(StringComparer.OrdinalIgnoreCase)];
+
+    /// <summary>Adds or replaces settings from "KEY=value" lines, optionally removes one, then restarts the site.</summary>
+    public async Task SaveSettingsAsync(string text, string? remove)
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            var settings = LoadSettings();
+            foreach (var raw in text.Split('\n'))
+            {
+                var line = raw.Trim();
+                if (line.Length == 0 || line.StartsWith('#')) continue;
+                var eq = line.IndexOf('=');
+                if (eq <= 0) throw new SiteException($"Each line must look like KEY=value. Problem: \"{line[..Math.Min(line.Length, 20)]}…\"");
+                // "Jwt:Key" is the appsettings spelling; "Jwt__Key" is the same thing as an environment variable.
+                var key = line[..eq].Trim().Replace(":", "__");
+                if (!SettingKeyPattern.IsMatch(key)) throw new SiteException($"\"{key}\" is not a valid setting name.");
+                if (ReservedSettings.Contains(key, StringComparer.OrdinalIgnoreCase))
+                    throw new SiteException($"{key} is managed by Site Host and cannot be set.");
+                settings[key] = line[(eq + 1)..].Trim();
+            }
+            if (!string.IsNullOrWhiteSpace(remove)) settings.Remove(remove.Trim());
+
+            File.WriteAllText(_settingsPath, JsonSerializer.Serialize(settings));
+            File.SetUnixFileMode(_settingsPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+
+            if (FindEntry(_current) is not null && _state != "stopped")
+            {
+                Log("--- Settings changed; restarting the site ---");
+                StopProcess();
+                _quickCrashes = 0;
+                StartProcess();
+                await WaitUntilListeningAsync(TimeSpan.FromSeconds(10));
+            }
+        }
+        finally { _gate.Release(); }
+    }
+
+    // ---- database backup and restore ----
+
+    public async Task<string> ExportDatabaseAsync()
+    {
+        var path = Path.Combine(_tmp, $"export-{Guid.NewGuid():N}.sql");
+        await _postgres.DumpAsync(path);
+        return path;
+    }
+
+    /// <summary>Replaces the whole database with an uploaded plain-SQL dump (pg_dump format).</summary>
+    public async Task ImportDatabaseAsync(Stream sql)
+    {
+        var upload = Path.Combine(_tmp, $"import-{Guid.NewGuid():N}.sql");
+        await _gate.WaitAsync();
+        try
+        {
+            await using (var file = File.Create(upload)) await sql.CopyToAsync(file);
+            var wasRunning = _proc is not null;
+            Log("--- Importing a database dump ---");
+            StopProcess();
+            try { await _postgres.ImportAsync(upload); }
+            finally
+            {
+                if (wasRunning)
+                {
+                    _quickCrashes = 0;
+                    StartProcess();
+                    await WaitUntilListeningAsync(TimeSpan.FromSeconds(15));
+                }
+            }
+            Log("--- Database import finished ---");
+        }
+        finally
+        {
+            File.Delete(upload);
+            _gate.Release();
+        }
+    }
+
     public async Task RestartAsync()
     {
         await _gate.WaitAsync();
@@ -320,6 +449,10 @@ class SiteRunner : IHostedService
         // Read in the site with builder.Configuration.GetConnectionString("Default").
         if (_postgres.State == "running")
             psi.Environment["ConnectionStrings__Default"] = _postgres.ConnectionString;
+        // Settings from the panel come last, so they can override the defaults above.
+        foreach (var (key, value) in LoadSettings())
+            if (!ReservedSettings.Contains(key, StringComparer.OrdinalIgnoreCase))
+                psi.Environment[key] = value;
 
         var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
         proc.OutputDataReceived += (_, e) => { if (e.Data is not null) Log(e.Data); };
@@ -552,6 +685,44 @@ class Postgres(string dataDir, Action<string> log)
         State = "stopped";
     }
 
+    string[] SiteLogin => ["-h", "127.0.0.1", "-p", _port.ToString(), "-U", Role];
+
+    public async Task DumpAsync(string path)
+    {
+        if (State != "running") throw new SiteException("The database is not running.");
+        // No owner or privilege statements, so the dump restores under any role name.
+        await RunAsync(Tool("pg_dump"), [.. SiteLogin, "--no-owner", "--no-privileges", "-f", path, Database]);
+    }
+
+    /// <summary>Replaces the database with a plain-SQL dump. The current contents are saved first and put back if the dump fails to load.</summary>
+    public async Task ImportAsync(string sqlPath)
+    {
+        if (State != "running") throw new SiteException("The database is not running.");
+
+        var backups = Path.Combine(Path.GetDirectoryName(dataDir)!, "db-backups");
+        Directory.CreateDirectory(backups);
+        var safety = Path.Combine(backups, $"before-import-{DateTime.Now:yyyyMMdd-HHmmss}.sql");
+        await DumpAsync(safety);
+        foreach (var old in Directory.GetFiles(backups, "before-import-*.sql").OrderDescending().Skip(3)) File.Delete(old);
+
+        async Task LoadAsync(string path)
+        {
+            await QueryAsync($"DROP DATABASE IF EXISTS {Database} WITH (FORCE)");
+            await QueryAsync($"CREATE DATABASE {Database} OWNER {Role}");
+            // One transaction: a dump that fails halfway leaves nothing behind.
+            await RunAsync(Tool("psql"), [.. SiteLogin, "-d", Database, "-q", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", path]);
+        }
+
+        try { await LoadAsync(sqlPath); }
+        catch (SiteException e)
+        {
+            log("The dump could not be loaded; putting the previous database back.");
+            await LoadAsync(safety);
+            throw new SiteException("The dump could not be loaded, so the database was left as it was. " + e.Message);
+        }
+        log($"The previous database was saved as {Path.GetFileName(safety)} in the app's db-backups folder.");
+    }
+
     string Tool(string name) => Path.Combine(_bin!, name);
 
     async Task<string> QueryAsync(string sql) =>
@@ -587,7 +758,11 @@ class Postgres(string dataDir, Action<string> log)
         var stderr = p.StandardError.ReadToEndAsync();
         await p.WaitForExitAsync();
         if (p.ExitCode != 0)
-            throw new SiteException($"{Path.GetFileName(file)} failed: {(await stderr).Trim()}");
+        {
+            var lines = (await stderr).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            var first = lines.FirstOrDefault(l => l.Contains("ERROR") || l.Contains("error")) ?? lines.FirstOrDefault() ?? "no details";
+            throw new SiteException($"{Path.GetFileName(file)} failed: {first}");
+        }
         return await stdout;
     }
 }
@@ -629,7 +804,7 @@ class Cloudflare(SiteRunner site) : IHostedService
         {
             if (File.Exists(SettingsPath))
                 _settings = JsonSerializer.Deserialize<Settings>(File.ReadAllText(SettingsPath));
-            if (File.Exists(CertPath) && _settings?.Hostname is not null) StartTunnel();
+            if (File.Exists(CertPath) && Hosts.Length > 0) StartTunnel();
         }
         catch (JsonException) { site.Log("[cloudflare] The saved tunnel settings are unreadable; set the hostname again."); }
         finally { _gate.Release(); }
@@ -652,13 +827,13 @@ class Cloudflare(SiteRunner site) : IHostedService
         var connected = File.Exists(CertPath);
         var state = _exe is null ? "unavailable"
             : !connected ? (LoginRunning ? "awaiting_login" : "not_connected")
-            : _settings?.Hostname is null ? "connected"
+            : Hosts.Length == 0 ? "connected"
             : TunnelRunning ? "running" : "stopped";
         return new
         {
             state,
             loginUrl = state == "awaiting_login" ? _loginUrl : null,
-            hostname = _settings?.Hostname,
+            hostnames = Hosts,
             tunnelName = _settings?.TunnelName,
         };
     }
@@ -709,8 +884,8 @@ class Cloudflare(SiteRunner site) : IHostedService
         finally { _gate.Release(); }
     }
 
-    /// <summary>Creates the tunnel on first use, points the hostname at it and (re)starts it.</summary>
-    public async Task SetHostnameAsync(string hostname, bool overwriteDns)
+    /// <summary>Creates the tunnel on first use, points one more hostname at it and (re)starts it.</summary>
+    public async Task AddHostnameAsync(string hostname, bool overwriteDns)
     {
         RequireInstalled();
         hostname = hostname.Trim().TrimEnd('.').ToLowerInvariant();
@@ -739,7 +914,7 @@ class Cloudflare(SiteRunner site) : IHostedService
                 : ["tunnel", "route", "dns", _settings!.TunnelId, hostname];
             await RunAsync(route);
 
-            Save(_settings with { Hostname = hostname });
+            Save(_settings with { Hostname = null, Hostnames = [.. Hosts.Where(h => h != hostname), hostname] });
             site.Log($"[cloudflare] {hostname} now points at this site.");
             Kill(ref _tunnel);
             StartTunnel();
@@ -747,6 +922,23 @@ class Cloudflare(SiteRunner site) : IHostedService
         catch (JsonException)
         {
             throw new SiteException("cloudflared returned an unexpected answer when creating the tunnel.");
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Stops serving a hostname. Its DNS record is left for the user to remove.</summary>
+    public async Task RemoveHostnameAsync(string hostname)
+    {
+        RequireInstalled();
+        hostname = hostname.Trim().ToLowerInvariant();
+        await _gate.WaitAsync();
+        try
+        {
+            if (_settings is null || !Hosts.Contains(hostname)) throw new SiteException("That address is not set up here.");
+            Save(_settings with { Hostname = null, Hostnames = [.. Hosts.Where(h => h != hostname)] });
+            site.Log($"[cloudflare] {hostname} removed. Its DNS record is left in place; remove it in the Cloudflare dashboard.");
+            Kill(ref _tunnel);
+            if (Hosts.Length > 0) StartTunnel();
         }
         finally { _gate.Release(); }
     }
@@ -765,7 +957,7 @@ class Cloudflare(SiteRunner site) : IHostedService
                 try { await RunAsync(["tunnel", "delete", "-f", _settings.TunnelId]); }
                 catch (SiteException e) { site.Log("[cloudflare] Could not delete the tunnel at Cloudflare: " + e.Message); }
             }
-            var hadHostname = _settings?.Hostname;
+            var hadHostname = Hosts.Length > 0 ? string.Join(", ", Hosts) : null;
             _settings = null;
             _loginUrl = null;
             if (Directory.Exists(_home)) Directory.Delete(_home, true);
@@ -787,8 +979,7 @@ class Cloudflare(SiteRunner site) : IHostedService
             tunnel: {s.TunnelId}
             credentials-file: {Path.Combine(CredentialsDir, s.TunnelId + ".json")}
             ingress:
-              - hostname: {s.Hostname}
-                service: http://127.0.0.1:{site.Port}
+            {string.Join("\n", Hosts.Select(h => $"  - hostname: {h}\n    service: http://127.0.0.1:{site.Port}"))}
               - service: http_status:404
 
             """);
@@ -805,7 +996,7 @@ class Cloudflare(SiteRunner site) : IHostedService
         proc.BeginOutputReadLine();
         proc.BeginErrorReadLine();
         _tunnel = proc;
-        site.Log($"[cloudflare] Tunnel started for https://{s.Hostname}");
+        site.Log($"[cloudflare] Tunnel started for {string.Join(", ", Hosts)}");
     }
 
     async Task RestartLaterAsync(Process exited)
@@ -815,7 +1006,7 @@ class Cloudflare(SiteRunner site) : IHostedService
         try
         {
             // Stopped on purpose, or already replaced.
-            if (_shuttingDown || !ReferenceEquals(exited, _tunnel) || _settings?.Hostname is null) return;
+            if (_shuttingDown || !ReferenceEquals(exited, _tunnel) || Hosts.Length == 0) return;
             site.Log("[cloudflare] The tunnel stopped; starting it again.");
             StartTunnel();
         }
@@ -873,5 +1064,8 @@ class Cloudflare(SiteRunner site) : IHostedService
         return await stdout;
     }
 
-    record Settings(string TunnelId, string TunnelName, string? Hostname);
+    // Hostname is the single address saved by version 1.1; newer versions use Hostnames.
+    record Settings(string TunnelId, string TunnelName, string? Hostname = null, string[]? Hostnames = null);
+
+    string[] Hosts => _settings?.Hostnames ?? (_settings?.Hostname is { } single ? [single] : []);
 }

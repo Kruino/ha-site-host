@@ -28,8 +28,21 @@ previous version** swaps to the version before the last upload. Upload limit: 20
 | `DATA_DIR` | A folder for files that must survive new uploads |
 | `ASPNETCORE_ENVIRONMENT` | `Production` |
 
+Anything you add under **Settings** in the panel is given to the site as well.
+
 Do not redirect to HTTPS in the app: a tunnel or proxy terminates TLS and talks
 plain HTTP to port 8080.
+
+## Settings
+
+The **Settings** section holds environment variables for the site: secrets and
+options that should not be inside the zip. Enter one `KEY=value` per line.
+ASP.NET reads `Section__Key` as the configuration value `Section:Key`, and the
+panel accepts either spelling.
+
+Values are stored in the app's data folder and are never shown again, only their
+names. Saving restarts the site. The port and `DATA_DIR` are managed by Site Host
+and cannot be set.
 
 ## Database
 
@@ -44,6 +57,12 @@ The database listens only inside the app's container. It is not reachable from
 your network or the internet, which is why it needs no password. Create your
 tables from the app (for example with EF Core migrations at startup).
 
+**Download a backup** in the panel gives you a plain SQL dump (`pg_dump`).
+**Replace database with this dump** loads such a dump: everything in the database
+is replaced, in one transaction, so a dump that fails to load changes nothing. A
+copy of the database as it was is kept in the app's `db-backups` folder (the
+last three).
+
 The database is kept when you upload a new version of the site or go back to a
 previous one, so a previous version runs against the current database.
 
@@ -55,6 +74,7 @@ its backups (full backups, and partial backups that include this app):
 - the uploaded site and the previous version
 - the PostgreSQL database
 - the `DATA_DIR` folder
+- the settings, including their secret values
 - the Cloudflare tunnel credentials
 
 The app is stopped while a backup is taken (`backup: cold`), so the database is
@@ -77,10 +97,13 @@ If a DNS record with that name already exists, publishing fails rather than
 replacing it. Tick **Replace an existing DNS record with this name** only if you
 are sure the name is not used for something else.
 
-**Change address** points a new name at the site; the old DNS record is left in
-place for you to remove in the Cloudflare dashboard. **Disconnect from
-Cloudflare** deletes the tunnel and forgets the account, and also leaves the DNS
-record in place.
+You can add several addresses, for example `example.com`, `www.example.com` and
+`api.example.com`. They all reach the same site, which sees the name that was
+used in the `Host` header. **Remove** stops serving one address and
+**Disconnect from Cloudflare** deletes the tunnel and forgets the account; both
+leave the DNS records in place for you to remove in the Cloudflare dashboard.
+
+Cloudflare limits request bodies through a tunnel (100 MB on the free plan).
 
 The tunnel serves only the hosted site. It does not expose Home Assistant, and
 it is independent of the separate Cloudflared app if you use that as well.
