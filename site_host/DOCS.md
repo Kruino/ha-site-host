@@ -55,34 +55,51 @@ its backups (full backups, and partial backups that include this app):
 - the uploaded site and the previous version
 - the PostgreSQL database
 - the `DATA_DIR` folder
+- the Cloudflare tunnel credentials
 
 The app is stopped while a backup is taken (`backup: cold`), so the database is
 copied after a clean shutdown. The site is offline for that moment. Restoring
 the backup brings back the site and the database together.
 
-## Publishing through a Cloudflare tunnel
+## Making the site public (Cloudflare)
 
-With the Cloudflared app, add the site as an additional host and leave Home
-Assistant itself out if you only want the site public:
+The **Public address (Cloudflare)** section of the panel sets up a Cloudflare
+Tunnel for the site. You need a domain whose DNS is managed by Cloudflare. No
+ports are opened on your router.
 
-```yaml
-additional_hosts:
-  - hostname: site.example.com
-    service: http://<home-assistant-ip>:8080
-```
+1. Select **Connect to Cloudflare**, then **Open Cloudflare to authorize**. Sign
+   in and choose the domain to use. The panel continues by itself.
+2. Enter the address for the site, for example `site.example.com`, and select
+   **Publish**. The app creates a tunnel named `site-host-xxxxxx`, creates the
+   DNS record and starts the tunnel.
 
-If your tunnel is managed in the Cloudflare Zero Trust dashboard, add the public
-hostname there instead, with the same service URL.
+If a DNS record with that name already exists, publishing fails rather than
+replacing it. Tick **Replace an existing DNS record with this name** only if you
+are sure the name is not used for something else.
 
-If port 8080 is taken, change the host port under the app's **Configuration >
-Network** and use that port in the service URL.
+**Change address** points a new name at the site; the old DNS record is left in
+place for you to remove in the Cloudflare dashboard. **Disconnect from
+Cloudflare** deletes the tunnel and forgets the account, and also leaves the DNS
+record in place.
+
+The tunnel serves only the hosted site. It does not expose Home Assistant, and
+it is independent of the separate Cloudflared app if you use that as well.
+
+### Using your own tunnel or proxy instead
+
+The site is also served on port 8080 of the Home Assistant machine, so you can
+point any tunnel or reverse proxy at `http://<home-assistant-ip>:8080`. If port
+8080 is taken, change the host port under the app's **Configuration > Network**.
 
 ## Security
 
 - Uploading a site means running its code on your Home Assistant machine. The
   panel is limited to Home Assistant administrators and is only reachable
   through Home Assistant; it is never served on the public port.
-- Whatever you upload is public once a tunnel points at port 8080. Add
+- Connecting to Cloudflare stores a certificate for the chosen domain in the
+  app's data folder (and so in your backups). It allows managing tunnels and DNS
+  records for that domain, so treat backups of this app as sensitive.
+- Whatever you upload is public once it has a public address. Add
   authentication to anything that should not be.
 
 ## Updating the app

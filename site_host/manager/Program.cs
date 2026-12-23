@@ -4,6 +4,7 @@ using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Http.Features;
 
 // Site Host manager.
@@ -25,6 +26,8 @@ builder.WebHost.ConfigureKestrel(k =>
 builder.Services.Configure<FormOptions>(o => o.MultipartBodyLengthLimit = MaxUploadBytes);
 builder.Services.AddSingleton<SiteRunner>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<SiteRunner>());
+builder.Services.AddSingleton<Cloudflare>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<Cloudflare>());
 
 var app = builder.Build();
 
@@ -74,18 +77,24 @@ app.MapPost("/api/upload", async (IFormFile? file, SiteRunner runner) =>
     }
 }).DisableAntiforgery();
 
-app.MapPost("/api/restart", async (SiteRunner runner) => await Act(runner.RestartAsync, runner));
-app.MapPost("/api/stop", async (SiteRunner runner) => await Act(runner.StopSiteAsync, runner));
-app.MapPost("/api/rollback", async (SiteRunner runner) => await Act(runner.RollbackAsync, runner));
+app.MapPost("/api/restart", async (SiteRunner runner) => await Act(runner.RestartAsync, runner.Status));
+app.MapPost("/api/stop", async (SiteRunner runner) => await Act(runner.StopSiteAsync, runner.Status));
+app.MapPost("/api/rollback", async (SiteRunner runner) => await Act(runner.RollbackAsync, runner.Status));
+
+app.MapGet("/api/cloudflare", (Cloudflare cf) => cf.Status());
+app.MapPost("/api/cloudflare/login", async (Cloudflare cf) => await Act(cf.BeginLoginAsync, cf.Status));
+app.MapPost("/api/cloudflare/hostname", async (HostnameRequest req, Cloudflare cf) =>
+    await Act(() => cf.SetHostnameAsync(req.Hostname ?? "", req.Overwrite), cf.Status));
+app.MapPost("/api/cloudflare/disconnect", async (Cloudflare cf) => await Act(cf.DisconnectAsync, cf.Status));
 
 app.Run();
 
-static async Task<IResult> Act(Func<Task> action, SiteRunner runner)
+static async Task<IResult> Act(Func<Task> action, Func<object> status)
 {
     try
     {
         await action();
-        return Results.Ok(runner.Status());
+        return Results.Ok(status());
     }
     catch (SiteException e)
     {
@@ -94,6 +103,8 @@ static async Task<IResult> Act(Func<Task> action, SiteRunner runner)
 }
 
 class SiteException(string message) : Exception(message);
+
+record HostnameRequest(string? Hostname, bool Overwrite);
 
 /// <summary>Stores the uploaded site under /data and keeps it running as a child process.</summary>
 class SiteRunner : IHostedService
@@ -431,7 +442,9 @@ class SiteRunner : IHostedService
         catch (Exception e) when (e is IOException or JsonException) { return null; }
     }
 
-    void Log(string line)
+    public int Port => _port;
+
+    public void Log(string line)
     {
         _log.Enqueue($"{DateTimeOffset.Now:HH:mm:ss} {line}");
         while (_log.Count > MaxLogLines) _log.TryDequeue(out _);
@@ -577,4 +590,288 @@ class Postgres(string dataDir, Action<string> log)
             throw new SiteException($"{Path.GetFileName(file)} failed: {(await stderr).Trim()}");
         return await stdout;
     }
+}
+
+/// <summary>
+/// Publishes the site through a Cloudflare Tunnel that this app creates and runs itself:
+/// authorize once in the browser, pick a hostname, and the tunnel and DNS record are made.
+/// </summary>
+class Cloudflare(SiteRunner site) : IHostedService
+{
+    static readonly Regex HostnamePattern =
+        new(@"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$", RegexOptions.Compiled);
+    static readonly Regex LoginUrlPattern = new(@"https://dash\.cloudflare\.com/\S+", RegexOptions.Compiled);
+
+    // cloudflared keeps its account certificate and tunnel credentials under $HOME/.cloudflared.
+    readonly string _home = Path.Combine(Environment.GetEnvironmentVariable("DATA_ROOT") ?? "/data", "cloudflare");
+    readonly string? _exe = new[] { "/usr/local/bin/cloudflared", "/usr/bin/cloudflared" }.FirstOrDefault(File.Exists);
+    readonly SemaphoreSlim _gate = new(1, 1);
+
+    Process? _login;
+    string? _loginUrl;
+    Process? _tunnel;
+    Settings? _settings;
+    bool _shuttingDown;
+
+    string CredentialsDir => Path.Combine(_home, ".cloudflared");
+    string CertPath => Path.Combine(CredentialsDir, "cert.pem");
+    string SettingsPath => Path.Combine(_home, "settings.json");
+    string ConfigPath => Path.Combine(_home, "config.yml");
+    bool LoginRunning => _login is { HasExited: false };
+    bool TunnelRunning => _tunnel is { HasExited: false };
+
+    public async Task StartAsync(CancellationToken ct)
+    {
+        if (_exe is null) return;
+        Directory.CreateDirectory(_home);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            if (File.Exists(SettingsPath))
+                _settings = JsonSerializer.Deserialize<Settings>(File.ReadAllText(SettingsPath));
+            if (File.Exists(CertPath) && _settings?.Hostname is not null) StartTunnel();
+        }
+        catch (JsonException) { site.Log("[cloudflare] The saved tunnel settings are unreadable; set the hostname again."); }
+        finally { _gate.Release(); }
+    }
+
+    public async Task StopAsync(CancellationToken ct)
+    {
+        _shuttingDown = true;
+        await _gate.WaitAsync(ct);
+        try
+        {
+            Kill(ref _login);
+            Kill(ref _tunnel);
+        }
+        finally { _gate.Release(); }
+    }
+
+    public object Status()
+    {
+        var connected = File.Exists(CertPath);
+        var state = _exe is null ? "unavailable"
+            : !connected ? (LoginRunning ? "awaiting_login" : "not_connected")
+            : _settings?.Hostname is null ? "connected"
+            : TunnelRunning ? "running" : "stopped";
+        return new
+        {
+            state,
+            loginUrl = state == "awaiting_login" ? _loginUrl : null,
+            hostname = _settings?.Hostname,
+            tunnelName = _settings?.TunnelName,
+        };
+    }
+
+    /// <summary>Starts the browser authorization and makes its URL available in Status().</summary>
+    public async Task BeginLoginAsync()
+    {
+        RequireInstalled();
+        await _gate.WaitAsync();
+        try
+        {
+            if (File.Exists(CertPath)) throw new SiteException("Already connected to Cloudflare.");
+            if (LoginRunning && _loginUrl is not null) return;
+            Kill(ref _login);
+
+            var url = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var proc = new Process { StartInfo = Command(["tunnel", "login"]), EnableRaisingEvents = true };
+            void OnLine(string? line)
+            {
+                if (line is null) return;
+                // The URL carries a one-time token, so it is shown in the panel but kept out of the log.
+                var match = LoginUrlPattern.Match(line);
+                if (match.Success) url.TrySetResult(match.Value);
+                else if (line.Trim().Length > 0) site.Log("[cloudflared] " + line.Trim());
+            }
+            proc.OutputDataReceived += (_, e) => OnLine(e.Data);
+            proc.ErrorDataReceived += (_, e) => OnLine(e.Data);
+            proc.Exited += (_, _) =>
+            {
+                url.TrySetException(new SiteException("cloudflared exited before giving a login link. See the log."));
+                site.Log(File.Exists(CertPath)
+                    ? "[cloudflare] Connected to your Cloudflare account."
+                    : "[cloudflare] The Cloudflare login ended without being authorized.");
+            };
+            proc.Start();
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+            _login = proc;
+
+            var done = await Task.WhenAny(url.Task, Task.Delay(TimeSpan.FromSeconds(30)));
+            if (done != url.Task)
+            {
+                Kill(ref _login);
+                throw new SiteException("cloudflared did not give a login link. See the log.");
+            }
+            _loginUrl = await url.Task;
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Creates the tunnel on first use, points the hostname at it and (re)starts it.</summary>
+    public async Task SetHostnameAsync(string hostname, bool overwriteDns)
+    {
+        RequireInstalled();
+        hostname = hostname.Trim().TrimEnd('.').ToLowerInvariant();
+        if (!HostnamePattern.IsMatch(hostname))
+            throw new SiteException("Enter a hostname such as site.example.com (no https://, no path).");
+
+        await _gate.WaitAsync();
+        try
+        {
+            if (!File.Exists(CertPath)) throw new SiteException("Connect to Cloudflare first.");
+
+            if (_settings is null)
+            {
+                var name = "site-host-" + Guid.NewGuid().ToString("N")[..6];
+                var created = await RunAsync(["tunnel", "create", "-o", "json", name]);
+                var id = JsonDocument.Parse(created).RootElement.GetProperty("id").GetString()
+                    ?? throw new SiteException("cloudflared did not return a tunnel id.");
+                Save(new Settings(id, name, null));
+                site.Log($"[cloudflare] Created tunnel {name}.");
+            }
+
+            // Without the overwrite flag cloudflared refuses to replace a record that already
+            // exists, which protects hostnames that are in use for something else.
+            string[] route = overwriteDns
+                ? ["tunnel", "route", "dns", "--overwrite-dns", _settings!.TunnelId, hostname]
+                : ["tunnel", "route", "dns", _settings!.TunnelId, hostname];
+            await RunAsync(route);
+
+            Save(_settings with { Hostname = hostname });
+            site.Log($"[cloudflare] {hostname} now points at this site.");
+            Kill(ref _tunnel);
+            StartTunnel();
+        }
+        catch (JsonException)
+        {
+            throw new SiteException("cloudflared returned an unexpected answer when creating the tunnel.");
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Stops and deletes the tunnel and forgets the Cloudflare account.</summary>
+    public async Task DisconnectAsync()
+    {
+        RequireInstalled();
+        await _gate.WaitAsync();
+        try
+        {
+            Kill(ref _login);
+            Kill(ref _tunnel);
+            if (_settings is not null && File.Exists(CertPath))
+            {
+                try { await RunAsync(["tunnel", "delete", "-f", _settings.TunnelId]); }
+                catch (SiteException e) { site.Log("[cloudflare] Could not delete the tunnel at Cloudflare: " + e.Message); }
+            }
+            var hadHostname = _settings?.Hostname;
+            _settings = null;
+            _loginUrl = null;
+            if (Directory.Exists(_home)) Directory.Delete(_home, true);
+            Directory.CreateDirectory(_home);
+            site.Log(hadHostname is null
+                ? "[cloudflare] Disconnected."
+                : $"[cloudflare] Disconnected. The DNS record for {hadHostname} is left in place; remove it in the Cloudflare dashboard.");
+        }
+        finally { _gate.Release(); }
+    }
+
+    // ---- helpers (callers hold _gate) ----
+
+    void StartTunnel()
+    {
+        var s = _settings!;
+        File.WriteAllText(ConfigPath,
+            $"""
+            tunnel: {s.TunnelId}
+            credentials-file: {Path.Combine(CredentialsDir, s.TunnelId + ".json")}
+            ingress:
+              - hostname: {s.Hostname}
+                service: http://127.0.0.1:{site.Port}
+              - service: http_status:404
+
+            """);
+
+        var proc = new Process
+        {
+            StartInfo = Command(["tunnel", "--no-autoupdate", "--loglevel", "warn", "--config", ConfigPath, "run"]),
+            EnableRaisingEvents = true,
+        };
+        proc.OutputDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) site.Log("[cloudflared] " + e.Data); };
+        proc.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) site.Log("[cloudflared] " + e.Data); };
+        proc.Exited += (_, _) => _ = RestartLaterAsync(proc);
+        proc.Start();
+        proc.BeginOutputReadLine();
+        proc.BeginErrorReadLine();
+        _tunnel = proc;
+        site.Log($"[cloudflare] Tunnel started for https://{s.Hostname}");
+    }
+
+    async Task RestartLaterAsync(Process exited)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(10));
+        await _gate.WaitAsync();
+        try
+        {
+            // Stopped on purpose, or already replaced.
+            if (_shuttingDown || !ReferenceEquals(exited, _tunnel) || _settings?.Hostname is null) return;
+            site.Log("[cloudflare] The tunnel stopped; starting it again.");
+            StartTunnel();
+        }
+        finally { _gate.Release(); }
+    }
+
+    void Save(Settings settings)
+    {
+        _settings = settings;
+        File.WriteAllText(SettingsPath, JsonSerializer.Serialize(settings));
+    }
+
+    void RequireInstalled()
+    {
+        if (_exe is null) throw new SiteException("cloudflared is not installed in this image.");
+    }
+
+    static void Kill(ref Process? proc)
+    {
+        var p = proc;
+        proc = null;
+        if (p is null) return;
+        try
+        {
+            if (!p.HasExited) { p.Kill(entireProcessTree: true); p.WaitForExit(5000); }
+        }
+        catch (InvalidOperationException) { }
+        p.Dispose();
+    }
+
+    ProcessStartInfo Command(string[] args)
+    {
+        var psi = new ProcessStartInfo(_exe!)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        psi.Environment["HOME"] = _home;
+        return psi;
+    }
+
+    async Task<string> RunAsync(string[] args)
+    {
+        using var p = Process.Start(Command(args))!;
+        var stdout = p.StandardOutput.ReadToEndAsync();
+        var stderr = p.StandardError.ReadToEndAsync();
+        await p.WaitForExitAsync();
+        if (p.ExitCode != 0)
+        {
+            var lines = (await stderr).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            throw new SiteException(lines.LastOrDefault() ?? $"cloudflared exited with code {p.ExitCode}.");
+        }
+        return await stdout;
+    }
+
+    record Settings(string TunnelId, string TunnelName, string? Hostname);
 }

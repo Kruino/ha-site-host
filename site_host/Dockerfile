@@ -8,8 +8,14 @@ FROM mcr.microsoft.com/dotnet/aspnet:10.0
 
 # PostgreSQL runs next to the site inside this container. Its data lives in /data/postgres.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends postgresql postgresql-client util-linux \
+    && apt-get install -y --no-install-recommends postgresql postgresql-client util-linux curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+# cloudflared publishes the site through a Cloudflare Tunnel, set up from the panel.
+RUN curl -fsSL -o /tmp/cloudflared.deb \
+      "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$(dpkg --print-architecture).deb" \
+    && dpkg -i /tmp/cloudflared.deb \
+    && rm /tmp/cloudflared.deb
 
 WORKDIR /manager
 COPY --from=build /out ./

@@ -1,9 +1,8 @@
 name: "Site Host"
-version: "1.0.0"
+version: "1.1.0"
 slug: "site_host"
 description: "Host an ASP.NET API + frontend website with a PostgreSQL database. Upload new versions from the Home Assistant UI."
-# TODO: set this to your repository, e.g. https://github.com/<you>/ha-site-host
-url: "https://github.com/YOUR_GITHUB_USER/ha-site-host"
+url: "https://github.com/Kruino/ha-site-host"
 arch:
   - aarch64
   - amd64

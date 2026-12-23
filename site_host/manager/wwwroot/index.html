@@ -33,6 +33,11 @@
   @media (prefers-color-scheme: dark) { button.primary { color: #0b0d0e; } }
   button:disabled { opacity: .5; cursor: default; }
   input[type=file] { font: inherit; max-width: 100%; }
+  input[type=text] { font: inherit; padding: .5rem .7rem; border-radius: 8px; border: 1px solid var(--line);
+                     background: transparent; color: var(--text); min-width: 16rem; flex: 1; }
+  a { color: var(--accent); }
+  label.check { display: flex; gap: .5rem; align-items: center; margin-top: .7rem; color: var(--muted); font-size: .9rem; }
+  p.text { margin: 0 0 .8rem; }
   .drop { border: 2px dashed var(--line); border-radius: 10px; padding: 1.1rem; }
   .drop.over { border-color: var(--accent); }
   .hint { color: var(--muted); font-size: .9rem; margin: .6rem 0 0; }
@@ -71,6 +76,12 @@
     </div>
     <progress id="progress" max="100" value="0" hidden></progress>
     <p id="uploadMsg" class="msg" hidden></p>
+  </section>
+
+  <section class="card" id="cfCard" hidden>
+    <h2>Public address (Cloudflare)</h2>
+    <div id="cfBody"></div>
+    <p id="cfMsg" class="msg" hidden></p>
   </section>
 
   <section class="card">
@@ -171,7 +182,66 @@ $('upload').onclick = () => {
   xhr.send(data);
 };
 
+// ---- Cloudflare ----
+let cfKey = '';
+function el(tag, props = {}, ...children) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...children); return e;
+}
+async function cfPost(path, body) {
+  show($('cfMsg'), 'Working…', '');
+  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                body: body ? JSON.stringify(body) : undefined });
+  const data = await r.json().catch(() => ({}));
+  if (r.ok) { show($('cfMsg'), ''); cfKey = ''; renderCf(data); }
+  else show($('cfMsg'), data.error || `Failed (${r.status})`, 'bad');
+}
+function renderCf(c) {
+  $('cfCard').hidden = c.state === 'unavailable';
+  // Rebuild only when something changed, so typing in the hostname box is not interrupted.
+  const key = JSON.stringify(c);
+  if (key === cfKey) return;
+  cfKey = key;
+  const body = $('cfBody');
+  if (c.state === 'not_connected') {
+    body.replaceChildren(
+      el('p', { className: 'text' }, 'Give the site a public address on a domain you have in Cloudflare. ' +
+        'No ports are opened on your router.'),
+      el('button', { className: 'primary', onclick: () => cfPost('api/cloudflare/login') }, 'Connect to Cloudflare'));
+  } else if (c.state === 'awaiting_login') {
+    body.replaceChildren(
+      el('p', { className: 'text' }, 'Step 1: open Cloudflare, sign in and choose the domain to use. ' +
+        'This page continues by itself when that is done.'),
+      el('div', { className: 'row' },
+        el('a', { href: c.loginUrl, target: '_blank', rel: 'noopener' }, 'Open Cloudflare to authorize'),
+        el('button', { onclick: () => cfPost('api/cloudflare/disconnect') }, 'Cancel')));
+  } else {
+    const input = el('input', { type: 'text', placeholder: 'site.example.com', value: c.hostname || '' });
+    const overwrite = el('input', { type: 'checkbox' });
+    const live = c.hostname
+      ? el('p', { className: 'text' }, c.state === 'running' ? 'Live at ' : 'Tunnel is not running for ',
+          el('a', { href: 'https://' + c.hostname, target: '_blank', rel: 'noopener' }, 'https://' + c.hostname))
+      : el('p', { className: 'text' }, 'Connected to Cloudflare. Step 2: choose the address for the site.');
+    body.replaceChildren(live,
+      el('div', { className: 'row' }, input,
+        el('button', { className: 'primary',
+          onclick: () => cfPost('api/cloudflare/hostname', { hostname: input.value, overwrite: overwrite.checked }) },
+          c.hostname ? 'Change address' : 'Publish')),
+      el('label', { className: 'check' }, overwrite, 'Replace an existing DNS record with this name'),
+      el('div', { className: 'row', style: 'margin-top:1rem' },
+        el('button', { onclick: () => { if (confirm('Remove the tunnel and disconnect from Cloudflare?')) cfPost('api/cloudflare/disconnect'); } },
+          'Disconnect from Cloudflare')));
+  }
+}
+async function refreshCf() {
+  try {
+    const r = await fetch('api/cloudflare', { cache: 'no-store' });
+    if (r.ok) renderCf(await r.json());
+  } catch { /* shown on the next successful poll */ }
+}
+
 refresh(); setInterval(refresh, 3000);
+refreshCf(); setInterval(refreshCf, 3000);
 </script>
 </body>
 </html>
