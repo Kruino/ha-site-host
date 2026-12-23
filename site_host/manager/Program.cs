@@ -1,0 +1,580 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
+using System.Text.Json;
+using Microsoft.AspNetCore.Http.Features;
+
+// Site Host manager.
+//
+// Listens on the ingress port only, which Home Assistant reaches through its
+// authenticated proxy. It never listens on the public site port: the uploaded
+// site owns that port, so nothing here is reachable from the internet.
+
+const long MaxUploadBytes = 200L * 1024 * 1024;
+
+var builder = WebApplication.CreateBuilder(args);
+
+var ingressPort = int.Parse(Environment.GetEnvironmentVariable("INGRESS_PORT") ?? "8099");
+builder.WebHost.ConfigureKestrel(k =>
+{
+    k.ListenAnyIP(ingressPort);
+    k.Limits.MaxRequestBodySize = MaxUploadBytes;
+});
+builder.Services.Configure<FormOptions>(o => o.MultipartBodyLengthLimit = MaxUploadBytes);
+builder.Services.AddSingleton<SiteRunner>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<SiteRunner>());
+
+var app = builder.Build();
+
+// Only the Supervisor's ingress proxy may talk to the manager. Uploading a
+// site means running its code, so this must not be reachable any other way.
+var allowedIps = (Environment.GetEnvironmentVariable("ALLOWED_IPS") ?? "172.30.32.2")
+    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+    .Select(IPAddress.Parse)
+    .ToHashSet();
+
+app.Use(async (ctx, next) =>
+{
+    var ip = ctx.Connection.RemoteIpAddress;
+    if (ip is { IsIPv4MappedToIPv6: true }) ip = ip.MapToIPv4();
+    if (ip is null || !allowedIps.Contains(ip))
+    {
+        ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+        return;
+    }
+    await next();
+});
+
+app.UseDefaultFiles();
+app.UseStaticFiles();
+
+app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
+
+app.MapGet("/api/status", (SiteRunner runner) => runner.Status());
+
+app.MapPost("/api/upload", async (IFormFile? file, SiteRunner runner) =>
+{
+    if (file is null || file.Length == 0)
+        return Results.BadRequest(new { error = "No file was uploaded." });
+    try
+    {
+        await using var stream = file.OpenReadStream();
+        await runner.DeployAsync(stream, Path.GetFileName(file.FileName));
+        return Results.Ok(runner.Status());
+    }
+    catch (SiteException e)
+    {
+        return Results.BadRequest(new { error = e.Message });
+    }
+    catch (InvalidDataException)
+    {
+        return Results.BadRequest(new { error = "That file is not a valid zip archive." });
+    }
+}).DisableAntiforgery();
+
+app.MapPost("/api/restart", async (SiteRunner runner) => await Act(runner.RestartAsync, runner));
+app.MapPost("/api/stop", async (SiteRunner runner) => await Act(runner.StopSiteAsync, runner));
+app.MapPost("/api/rollback", async (SiteRunner runner) => await Act(runner.RollbackAsync, runner));
+
+app.Run();
+
+static async Task<IResult> Act(Func<Task> action, SiteRunner runner)
+{
+    try
+    {
+        await action();
+        return Results.Ok(runner.Status());
+    }
+    catch (SiteException e)
+    {
+        return Results.BadRequest(new { error = e.Message });
+    }
+}
+
+class SiteException(string message) : Exception(message);
+
+/// <summary>Stores the uploaded site under /data and keeps it running as a child process.</summary>
+class SiteRunner : IHostedService
+{
+    const long MaxUnpackedBytes = 1024L * 1024 * 1024;
+    const string MetaFile = ".sitehost.json";
+    const int MaxLogLines = 400;
+    const int MaxQuickCrashes = 5;
+
+    readonly string _sites, _current, _previous, _appData;
+    readonly int _port;
+    readonly SemaphoreSlim _gate = new(1, 1);
+    readonly ConcurrentQueue<string> _log = new();
+    readonly Postgres _postgres;
+
+    Process? _proc;
+    string _state = "empty"; // empty | starting | running | stopped | crashed | failed
+    DateTimeOffset? _startedAt;
+    int _quickCrashes;
+    bool _shuttingDown;
+
+    public SiteRunner()
+    {
+        var root = Environment.GetEnvironmentVariable("DATA_ROOT") ?? "/data";
+        _sites = Path.Combine(root, "sites");
+        _current = Path.Combine(_sites, "current");
+        _previous = Path.Combine(_sites, "previous");
+        _appData = Path.Combine(root, "appdata");
+        _port = int.Parse(Environment.GetEnvironmentVariable("SITE_PORT") ?? "8080");
+        _postgres = new Postgres(Path.Combine(root, "postgres"), Log);
+    }
+
+    public async Task StartAsync(CancellationToken ct)
+    {
+        Directory.CreateDirectory(_sites);
+        Directory.CreateDirectory(_appData);
+        foreach (var leftover in Directory.GetDirectories(_sites, "incoming-*"))
+            Directory.Delete(leftover, true);
+
+        await _gate.WaitAsync(ct);
+        try
+        {
+            // The database comes up first so the site can connect as soon as it starts.
+            await _postgres.StartAsync();
+            if (FindEntry(_current) is not null) StartProcess();
+            else Log("No site uploaded yet.");
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task StopAsync(CancellationToken ct)
+    {
+        _shuttingDown = true;
+        await _gate.WaitAsync(ct);
+        try
+        {
+            StopProcess();
+            await _postgres.StopAsync();
+        }
+        finally { _gate.Release(); }
+    }
+
+    public object Status()
+    {
+        var entry = FindEntry(_current);
+        var meta = ReadMeta(_current);
+        return new
+        {
+            state = entry is null ? "empty" : _state,
+            port = _port,
+            entry = entry is null ? null : Path.GetFileName(entry),
+            fileName = meta?.FileName,
+            uploadedAt = meta?.UploadedAt,
+            startedAt = _startedAt,
+            listening = _state == "running" && IsListening(),
+            hasPrevious = FindEntry(_previous) is not null,
+            previousUploadedAt = ReadMeta(_previous)?.UploadedAt,
+            database = new { state = _postgres.State, name = Postgres.Database, version = _postgres.Version },
+            log = _log.ToArray(),
+        };
+    }
+
+    public async Task DeployAsync(Stream zip, string fileName)
+    {
+        var incoming = Path.Combine(_sites, "incoming-" + Guid.NewGuid().ToString("N"));
+        await _gate.WaitAsync();
+        try
+        {
+            using (var archive = OpenZip(zip))
+            {
+                if (archive.Entries.Sum(e => e.Length) > MaxUnpackedBytes)
+                    throw new SiteException("The archive unpacks to more than 1 GB.");
+                // ExtractToDirectory refuses entries that would land outside the target.
+                archive.ExtractToDirectory(incoming);
+            }
+
+            // Accept both "files at the top level" and "one folder holding the files".
+            var siteRoot = incoming;
+            if (FindEntry(siteRoot) is null
+                && Directory.GetFiles(siteRoot).Length == 0
+                && Directory.GetDirectories(siteRoot) is [var only])
+                siteRoot = only;
+
+            if (FindEntry(siteRoot) is null)
+                throw new SiteException(
+                    "This zip is not a published ASP.NET app. It must contain exactly one " +
+                    "*.runtimeconfig.json with its matching .dll (the output of `dotnet publish`).");
+
+            File.WriteAllText(Path.Combine(siteRoot, MetaFile),
+                JsonSerializer.Serialize(new SiteMeta(fileName, DateTimeOffset.UtcNow)));
+
+            Log($"--- Deploying {fileName} ---");
+            StopProcess();
+            if (Directory.Exists(_previous)) Directory.Delete(_previous, true);
+            if (Directory.Exists(_current)) Directory.Move(_current, _previous);
+            Directory.Move(siteRoot, _current);
+
+            _quickCrashes = 0;
+            StartProcess();
+            if (await WaitUntilListeningAsync(TimeSpan.FromSeconds(30)))
+                return;
+
+            // The new version did not come up: put the old one back.
+            var tail = string.Join("\n", _log.TakeLast(15));
+            StopProcess();
+            Directory.Delete(_current, true);
+            if (Directory.Exists(_previous))
+            {
+                Directory.Move(_previous, _current);
+                Log("--- New version failed to start; restored the previous one ---");
+                StartProcess();
+            }
+            else
+            {
+                _state = "empty";
+            }
+            throw new SiteException($"The site did not start listening on port {_port}, so it was not kept.\n\n{tail}");
+        }
+        finally
+        {
+            if (Directory.Exists(incoming)) Directory.Delete(incoming, true);
+            _gate.Release();
+        }
+    }
+
+    public async Task RestartAsync()
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            if (FindEntry(_current) is null) throw new SiteException("No site has been uploaded.");
+            Log("--- Restart requested ---");
+            StopProcess();
+            _quickCrashes = 0;
+            StartProcess();
+            await WaitUntilListeningAsync(TimeSpan.FromSeconds(10));
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task StopSiteAsync()
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            Log("--- Stop requested ---");
+            StopProcess();
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task RollbackAsync()
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            if (FindEntry(_previous) is null) throw new SiteException("There is no previous version to go back to.");
+            Log("--- Switching to the previous version ---");
+            StopProcess();
+            var swap = Path.Combine(_sites, "incoming-swap");
+            Directory.Move(_current, swap);
+            Directory.Move(_previous, _current);
+            Directory.Move(swap, _previous);
+            _quickCrashes = 0;
+            StartProcess();
+            await WaitUntilListeningAsync(TimeSpan.FromSeconds(10));
+        }
+        finally { _gate.Release(); }
+    }
+
+    // ---- process handling (callers hold _gate) ----
+
+    void StartProcess()
+    {
+        var entry = FindEntry(_current);
+        if (entry is null) { _state = "empty"; return; }
+
+        var psi = new ProcessStartInfo("dotnet")
+        {
+            WorkingDirectory = _current,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        psi.ArgumentList.Add(entry);
+        psi.Environment.Remove("ASPNETCORE_URLS");
+        psi.Environment["ASPNETCORE_HTTP_PORTS"] = _port.ToString();
+        psi.Environment["ASPNETCORE_ENVIRONMENT"] = "Production";
+        // Lets a site built for an older .NET run on the runtime in this image.
+        psi.Environment["DOTNET_ROLL_FORWARD"] = "Major";
+        // Folder that survives new uploads, restarts and app updates.
+        psi.Environment["DATA_DIR"] = _appData;
+        // Read in the site with builder.Configuration.GetConnectionString("Default").
+        if (_postgres.State == "running")
+            psi.Environment["ConnectionStrings__Default"] = _postgres.ConnectionString;
+
+        var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        proc.OutputDataReceived += (_, e) => { if (e.Data is not null) Log(e.Data); };
+        proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) Log(e.Data); };
+        proc.Exited += (_, _) => _ = OnExitedAsync(proc);
+
+        _proc = proc;
+        _state = "starting";
+        _startedAt = DateTimeOffset.UtcNow;
+        proc.Start();
+        proc.BeginOutputReadLine();
+        proc.BeginErrorReadLine();
+        Log($"Started {Path.GetFileName(entry)} on port {_port} (pid {proc.Id}).");
+        _state = "running";
+    }
+
+    void StopProcess()
+    {
+        var proc = _proc;
+        _proc = null;
+        if (proc is null) return;
+        try
+        {
+            if (!proc.HasExited)
+            {
+                proc.Kill(entireProcessTree: true);
+                proc.WaitForExit(5000);
+            }
+        }
+        catch (InvalidOperationException) { }
+        proc.Dispose();
+        if (_state != "empty") _state = "stopped";
+    }
+
+    async Task OnExitedAsync(Process proc)
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            // Stopped on purpose, or already replaced by a newer process.
+            if (!ReferenceEquals(proc, _proc) || _shuttingDown) return;
+
+            var ranFor = DateTimeOffset.UtcNow - (_startedAt ?? DateTimeOffset.UtcNow);
+            _quickCrashes = ranFor < TimeSpan.FromMinutes(1) ? _quickCrashes + 1 : 0;
+            Log($"The site exited with code {proc.ExitCode}.");
+            _proc = null;
+            proc.Dispose();
+
+            if (_quickCrashes >= MaxQuickCrashes)
+            {
+                _state = "failed";
+                Log("It keeps crashing right after start, so it will not be restarted again. Upload a fix or press Restart.");
+                return;
+            }
+            _state = "crashed";
+        }
+        finally { _gate.Release(); }
+
+        await Task.Delay(TimeSpan.FromSeconds(5));
+
+        await _gate.WaitAsync();
+        try
+        {
+            if (_state == "crashed" && _proc is null && !_shuttingDown) StartProcess();
+        }
+        finally { _gate.Release(); }
+    }
+
+    async Task<bool> WaitUntilListeningAsync(TimeSpan timeout)
+    {
+        var proc = _proc;
+        var deadline = DateTimeOffset.UtcNow + timeout;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            if (proc is null || proc.HasExited) return false;
+            if (IsListening()) return true;
+            await Task.Delay(300);
+        }
+        return false;
+    }
+
+    bool IsListening()
+    {
+        try
+        {
+            using var client = new TcpClient();
+            return client.ConnectAsync(IPAddress.Loopback, _port).Wait(500) && client.Connected;
+        }
+        catch (Exception) { return false; }
+    }
+
+    // ---- helpers ----
+
+    static ZipArchive OpenZip(Stream stream)
+    {
+        // Malformed input surfaces as several exception types depending on where parsing fails.
+        try { return new ZipArchive(stream, ZipArchiveMode.Read); }
+        catch (Exception e) when (e is InvalidDataException or ArgumentException or IOException)
+        {
+            throw new SiteException("That file is not a valid zip archive.");
+        }
+    }
+
+    /// <summary>Returns the entry .dll of a published app, or null if the folder is not one.</summary>
+    static string? FindEntry(string dir)
+    {
+        if (!Directory.Exists(dir)) return null;
+        if (Directory.GetFiles(dir, "*.runtimeconfig.json") is not [var config]) return null;
+        var dll = config[..^".runtimeconfig.json".Length] + ".dll";
+        return File.Exists(dll) ? dll : null;
+    }
+
+    static SiteMeta? ReadMeta(string dir)
+    {
+        try
+        {
+            var path = Path.Combine(dir, MetaFile);
+            return File.Exists(path) ? JsonSerializer.Deserialize<SiteMeta>(File.ReadAllText(path)) : null;
+        }
+        catch (Exception e) when (e is IOException or JsonException) { return null; }
+    }
+
+    void Log(string line)
+    {
+        _log.Enqueue($"{DateTimeOffset.Now:HH:mm:ss} {line}");
+        while (_log.Count > MaxLogLines) _log.TryDequeue(out _);
+    }
+
+    record SiteMeta(string FileName, DateTimeOffset UploadedAt);
+}
+
+/// <summary>
+/// Runs a PostgreSQL server next to the site. It listens on loopback only, so it is
+/// reachable from the site but from nowhere outside this container.
+/// </summary>
+class Postgres(string dataDir, Action<string> log)
+{
+    public const string Database = "site";
+    const string Role = "site";
+
+    readonly int _port = int.Parse(Environment.GetEnvironmentVariable("PG_PORT") ?? "5432");
+    readonly string? _bin = Directory.Exists("/usr/lib/postgresql")
+        ? Directory.GetDirectories("/usr/lib/postgresql").OrderDescending().Select(d => Path.Combine(d, "bin")).FirstOrDefault()
+        : null;
+    Process? _server;
+
+    public string State { get; private set; } = "stopped"; // stopped | starting | running | failed | unavailable
+    public string? Version => _bin is null ? null : Path.GetFileName(Path.GetDirectoryName(_bin));
+    public string ConnectionString => $"Host=127.0.0.1;Port={_port};Database={Database};Username={Role}";
+
+    public async Task StartAsync()
+    {
+        if (_bin is null)
+        {
+            State = "unavailable";
+            log("PostgreSQL is not installed in this image; continuing without a database.");
+            return;
+        }
+        try
+        {
+            State = "starting";
+            var versionFile = Path.Combine(dataDir, "PG_VERSION");
+            Directory.CreateDirectory(dataDir);
+            // Ownership can change when a backup is restored, and PostgreSQL refuses to start otherwise.
+            await RunAsync("chown", ["-R", "postgres:postgres", dataDir]);
+            await RunAsync("chmod", ["700", dataDir]);
+
+            if (!File.Exists(versionFile))
+            {
+                log("Creating a new PostgreSQL database cluster.");
+                await RunAsync(Tool("initdb"),
+                    ["-D", dataDir, "-E", "UTF8", "--locale=C.UTF-8", "--auth-local=trust", "--auth-host=trust"],
+                    asPostgres: true);
+            }
+            else if (File.ReadAllText(versionFile).Trim() != Version)
+            {
+                throw new SiteException(
+                    $"The stored database was created by PostgreSQL {File.ReadAllText(versionFile).Trim()}, " +
+                    $"but this image ships PostgreSQL {Version}. It needs a dump and restore to move across.");
+            }
+
+            var psi = AsPostgres(Tool("postgres"),
+                ["-D", dataDir, "-c", "listen_addresses=127.0.0.1", "-c", $"port={_port}"]);
+            psi.RedirectStandardOutput = psi.RedirectStandardError = true;
+            _server = new Process { StartInfo = psi };
+            _server.OutputDataReceived += (_, e) => { if (e.Data is not null) log("[postgres] " + e.Data); };
+            _server.ErrorDataReceived += (_, e) => { if (e.Data is not null) log("[postgres] " + e.Data); };
+            _server.Start();
+            _server.BeginOutputReadLine();
+            _server.BeginErrorReadLine();
+
+            var ready = false;
+            for (var i = 0; i < 120 && !ready && !_server.HasExited; i++)
+            {
+                ready = await TryRunAsync(Tool("pg_isready"), ["-q", "-h", "127.0.0.1", "-p", _port.ToString(), "-U", "postgres"]);
+                if (!ready) await Task.Delay(500);
+            }
+            if (!ready) throw new SiteException("PostgreSQL did not become ready.");
+
+            // Idempotent: only creates the role and database the first time.
+            if (await QueryAsync($"SELECT 1 FROM pg_roles WHERE rolname = '{Role}'") != "1")
+                await QueryAsync($"CREATE ROLE {Role} LOGIN");
+            if (await QueryAsync($"SELECT 1 FROM pg_database WHERE datname = '{Database}'") != "1")
+                await QueryAsync($"CREATE DATABASE {Database} OWNER {Role}");
+
+            State = "running";
+            log($"PostgreSQL {Version} is running; database \"{Database}\" is ready.");
+        }
+        catch (Exception e) when (e is SiteException or IOException or System.ComponentModel.Win32Exception)
+        {
+            State = "failed";
+            log("PostgreSQL could not be started: " + e.Message);
+        }
+    }
+
+    public async Task StopAsync()
+    {
+        if (_server is null) return;
+        try
+        {
+            // A "fast" shutdown rolls back open transactions and writes a clean checkpoint.
+            await TryRunAsync(Tool("pg_ctl"), ["stop", "-D", dataDir, "-m", "fast", "-w", "-t", "20"], asPostgres: true);
+            if (!_server.HasExited) _server.Kill(entireProcessTree: true);
+        }
+        catch (InvalidOperationException) { }
+        _server.Dispose();
+        _server = null;
+        State = "stopped";
+    }
+
+    string Tool(string name) => Path.Combine(_bin!, name);
+
+    async Task<string> QueryAsync(string sql) =>
+        (await RunAsync(Tool("psql"),
+            ["-h", "127.0.0.1", "-p", _port.ToString(), "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-tAc", sql])).Trim();
+
+    static ProcessStartInfo AsPostgres(string file, string[] args)
+    {
+        // PostgreSQL refuses to run as root, so drop to the postgres user.
+        var psi = new ProcessStartInfo("runuser") { UseShellExecute = false };
+        foreach (var a in (string[])["-u", "postgres", "--", file, .. args]) psi.ArgumentList.Add(a);
+        return psi;
+    }
+
+    async Task<bool> TryRunAsync(string file, string[] args, bool asPostgres = false)
+    {
+        try { await RunAsync(file, args, asPostgres); return true; }
+        catch (SiteException) { return false; }
+    }
+
+    static async Task<string> RunAsync(string file, string[] args, bool asPostgres = false)
+    {
+        ProcessStartInfo psi;
+        if (asPostgres) psi = AsPostgres(file, args);
+        else
+        {
+            psi = new ProcessStartInfo(file) { UseShellExecute = false };
+            foreach (var a in args) psi.ArgumentList.Add(a);
+        }
+        psi.RedirectStandardOutput = psi.RedirectStandardError = true;
+        using var p = Process.Start(psi)!;
+        var stdout = p.StandardOutput.ReadToEndAsync();
+        var stderr = p.StandardError.ReadToEndAsync();
+        await p.WaitForExitAsync();
+        if (p.ExitCode != 0)
+            throw new SiteException($"{Path.GetFileName(file)} failed: {(await stderr).Trim()}");
+        return await stdout;
+    }
+}

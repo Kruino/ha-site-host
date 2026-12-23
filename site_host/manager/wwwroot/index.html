@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Site Host</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f4f5f7; --card: #fff; --text: #1c1e21; --muted: #666d76; --line: #dfe2e6;
+    --accent: #0b6bcb; --ok: #1a7f37; --warn: #9a6700; --bad: #c62828; --log: #14171a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111315; --card: #1c1f22; --text: #e6e8ea; --muted: #9aa2ab; --line: #2c3136;
+            --accent: #58a6ff; --ok: #4ac26b; --warn: #d4a72c; --bad: #ff7b72; --log: #0b0d0e; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 46rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; display: grid; gap: 1rem; }
+  h1 { font-size: 1.4rem; margin: 0; }
+  h2 { font-size: 1rem; margin: 0 0 .75rem; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1.1rem 1.25rem; }
+  .status { display: flex; align-items: center; gap: .6rem; font-size: 1.1rem; font-weight: 600; }
+  .dot { width: .7rem; height: .7rem; border-radius: 50%; background: var(--muted); flex: none; }
+  .ok .dot { background: var(--ok); } .warn .dot { background: var(--warn); } .bad .dot { background: var(--bad); }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: .3rem 1.25rem; margin: .9rem 0 0; }
+  dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
+  .row { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; }
+  button, .file { font: inherit; border-radius: 8px; padding: .5rem .9rem; border: 1px solid var(--line);
+                  background: transparent; color: var(--text); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  @media (prefers-color-scheme: dark) { button.primary { color: #0b0d0e; } }
+  button:disabled { opacity: .5; cursor: default; }
+  input[type=file] { font: inherit; max-width: 100%; }
+  .drop { border: 2px dashed var(--line); border-radius: 10px; padding: 1.1rem; }
+  .drop.over { border-color: var(--accent); }
+  .hint { color: var(--muted); font-size: .9rem; margin: .6rem 0 0; }
+  .msg { margin: .8rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .msg.bad { color: var(--bad); } .msg.ok { color: var(--ok); }
+  pre { margin: 0; background: var(--log); color: #d6dbe0; border-radius: 8px; padding: .8rem;
+        font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        max-height: 22rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+  progress { width: 100%; margin-top: .8rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Site Host</h1>
+
+  <section class="card">
+    <div id="status" class="status"><span class="dot"></span><span id="statusText">Loading…</span></div>
+    <dl id="facts"></dl>
+    <div class="row" style="margin-top:1rem">
+      <button id="restart">Restart</button>
+      <button id="stop">Stop</button>
+      <button id="rollback">Go back to previous version</button>
+    </div>
+    <p id="actionMsg" class="msg" hidden></p>
+  </section>
+
+  <section class="card">
+    <h2>Upload a new version</h2>
+    <div id="drop" class="drop">
+      <div class="row">
+        <input id="file" type="file" accept=".zip,application/zip">
+        <button id="upload" class="primary" disabled>Upload and start</button>
+      </div>
+      <p class="hint">A zip of your published ASP.NET app (the output of <code>dotnet publish</code>,
+        with the built frontend in <code>wwwroot</code>). You can also drop the file here.</p>
+    </div>
+    <progress id="progress" max="100" value="0" hidden></progress>
+    <p id="uploadMsg" class="msg" hidden></p>
+  </section>
+
+  <section class="card">
+    <h2>Log</h2>
+    <pre id="log">…</pre>
+  </section>
+</main>
+
+<script>
+// Every URL here is relative: Home Assistant serves this page under a path prefix.
+const $ = (id) => document.getElementById(id);
+const labels = {
+  empty:    ['', 'No site uploaded yet'],
+  starting: ['warn', 'Starting…'],
+  running:  ['ok', 'Running'],
+  stopped:  ['warn', 'Stopped'],
+  crashed:  ['bad', 'Crashed, restarting shortly'],
+  failed:   ['bad', 'Keeps crashing, not restarting'],
+};
+const when = (iso) => iso ? new Date(iso).toLocaleString() : '';
+
+function show(el, text, kind) {
+  el.hidden = !text; el.textContent = text || ''; el.className = 'msg ' + (kind || '');
+}
+
+function render(s) {
+  let [cls, text] = labels[s.state] || ['', s.state];
+  if (s.state === 'running' && !s.listening) { cls = 'warn'; text = 'Running, but not answering on port ' + s.port; }
+  $('status').className = 'status ' + cls;
+  $('statusText').textContent = text;
+
+  const facts = [];
+  const dbLabels = { running: 'Running', starting: 'Starting…', stopped: 'Stopped',
+                     failed: 'Failed to start (see log)', unavailable: 'Not available' };
+  facts.push(['Database', `PostgreSQL ${s.database.version || ''} "${s.database.name}": ${dbLabels[s.database.state] || s.database.state}`]);
+  if (s.entry) {
+    facts.push(['App', s.entry], ['Uploaded', `${when(s.uploadedAt)} (${s.fileName})`],
+               ['Started', when(s.startedAt)], ['Port', s.port]);
+    if (s.hasPrevious) facts.push(['Previous version', when(s.previousUploadedAt)]);
+  }
+  $('facts').replaceChildren(...facts.flatMap(([k, v]) => {
+    const dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = k; dd.textContent = v; return [dt, dd];
+  }));
+
+  $('restart').disabled = !s.entry;
+  $('stop').disabled = !s.entry || s.state === 'stopped';
+  $('rollback').disabled = !s.hasPrevious;
+
+  const log = $('log'), atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
+  log.textContent = s.log.length ? s.log.join('\n') : 'Nothing logged yet.';
+  if (atBottom) log.scrollTop = log.scrollHeight;
+}
+
+async function refresh() {
+  try {
+    const r = await fetch('api/status', { cache: 'no-store' });
+    if (r.ok) render(await r.json());
+  } catch { /* shown on the next successful poll */ }
+}
+
+async function act(path) {
+  show($('actionMsg'), '');
+  const r = await fetch(path, { method: 'POST' });
+  const body = await r.json().catch(() => ({}));
+  if (r.ok) render(body); else show($('actionMsg'), body.error || `Failed (${r.status})`, 'bad');
+}
+$('restart').onclick = () => act('api/restart');
+$('stop').onclick = () => act('api/stop');
+$('rollback').onclick = () => act('api/rollback');
+
+let chosen = null;
+function choose(file) { chosen = file || null; $('upload').disabled = !chosen; }
+$('file').onchange = (e) => choose(e.target.files[0]);
+const drop = $('drop');
+drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = (e) => {
+  e.preventDefault(); drop.classList.remove('over');
+  const f = e.dataTransfer.files[0];
+  if (f) { choose(f); show($('uploadMsg'), 'Selected ' + f.name, ''); }
+};
+
+$('upload').onclick = () => {
+  if (!chosen) return;
+  const data = new FormData(); data.append('file', chosen);
+  const xhr = new XMLHttpRequest(), bar = $('progress');
+  xhr.open('POST', 'api/upload');
+  xhr.upload.onprogress = (e) => { if (e.lengthComputable) bar.value = 100 * e.loaded / e.total; };
+  xhr.onloadend = () => {
+    bar.hidden = true; $('upload').disabled = false;
+    let body = {}; try { body = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
+    if (xhr.status === 200) { render(body); show($('uploadMsg'), 'Uploaded and running.', 'ok'); }
+    else show($('uploadMsg'), body.error || `Upload failed (${xhr.status || 'no response'}).`, 'bad');
+  };
+  bar.value = 0; bar.hidden = false; $('upload').disabled = true;
+  show($('uploadMsg'), 'Uploading and starting…', '');
+  xhr.send(data);
+};
+
+refresh(); setInterval(refresh, 3000);
+</script>
+</body>
+</html>

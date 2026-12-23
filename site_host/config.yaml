@@ -1,0 +1,34 @@
+name: "Site Host"
+version: "1.0.0"
+slug: "site_host"
+description: "Host an ASP.NET API + frontend website with a PostgreSQL database. Upload new versions from the Home Assistant UI."
+# TODO: set this to your repository, e.g. https://github.com/<you>/ha-site-host
+url: "https://github.com/YOUR_GITHUB_USER/ha-site-host"
+arch:
+  - aarch64
+  - amd64
+startup: application
+boot: auto
+
+# Admin panel, reachable only through Home Assistant (administrators only).
+ingress: true
+ingress_port: 8099
+ingress_stream: true
+panel_icon: "mdi:web"
+panel_title: "Site Host"
+panel_admin: true
+
+# The uploaded website. This is the port to point a Cloudflare tunnel at.
+ports:
+  8080/tcp: 8080
+ports_description:
+  8080/tcp: "The hosted website (HTTP)"
+
+# /data (the uploaded site and the PostgreSQL database) is part of Home Assistant
+# backups. "cold" stops the app while a backup is taken, so the database files are
+# copied after a clean shutdown and never halfway through a write.
+backup: cold
+# Seconds allowed for PostgreSQL to shut down cleanly before the container is killed.
+timeout: 60
+
+watchdog: "http://[HOST]:[PORT:8099]/health"
