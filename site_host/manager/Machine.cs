@@ -13,6 +13,8 @@ static class Proc
     // The host's own environment holds the Supervisor's token, so nothing is handed on that is not listed here.
     static readonly string[] Inherited = ["PATH", "TZ", "LANG", "LC_ALL", "HOSTNAME"];
 
+    static readonly int OwnOomScore = int.TryParse(File.ReadAllText("/proc/self/oom_score_adj"), out var score) ? Math.Max(0, score) : 0;
+
     public static ProcessStartInfo Info(string file, IEnumerable<string> args, string? user = null, int oomScore = 0)
     {
         var psi = new ProcessStartInfo { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
@@ -21,7 +23,8 @@ static class Proc
             command = ["setpriv", "--reuid", user, "--regid", user, "--clear-groups",
                 "--no-new-privs", "--inh-caps=-all", "--bounding-set=-all", "--", .. command];
         // When memory runs out Linux ends the process with the highest score: a site, not the database.
-        if (oomScore > 0) command = ["choom", "-n", oomScore.ToString(), "--", .. command];
+        // On top of the score this program has itself: Home Assistant starts apps with 200, and going below that is refused.
+        if (oomScore > 0) command = ["choom", "-n", Math.Min(1000, OwnOomScore + oomScore).ToString(), "--", .. command];
         psi.FileName = command[0];
         foreach (var a in command.Skip(1)) psi.ArgumentList.Add(a);
 

@@ -1,5 +1,5 @@
 name: "Site Host"
-version: "2.0.0"
+version: "2.0.1"
 slug: "site_host"
 description: "Host websites, ASP.NET apps and PostgreSQL databases, each managed on its own from the Home Assistant UI."
 url: "https://github.com/Kruino/ha-site-host"

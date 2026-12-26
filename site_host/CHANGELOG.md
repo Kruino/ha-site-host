@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1
+
+- Fixed: sites could not be reached under Home Assistant, because the program that takes in visitors did not start there.
+
 ## 2.0.0
 
 - Several sites: each has its own address, upload, versions, settings, log, and start and stop.
