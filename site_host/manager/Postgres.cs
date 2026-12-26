@@ -17,6 +17,7 @@ partial class Postgres(string root, SystemLog log)
         ? Directory.GetDirectories("/usr/lib/postgresql").OrderDescending().Select(d => Path.Combine(d, "bin")).FirstOrDefault()
         : null;
     Process? _server;
+    volatile bool _stopping;
 
     public string State { get; private set; } = "stopped"; // stopped | starting | running | failed | unavailable
     public string? Version => _bin is null ? null : Path.GetFileName(Path.GetDirectoryName(_bin));
@@ -36,16 +37,19 @@ partial class Postgres(string root, SystemLog log)
         {
             State = "starting";
             var versionFile = Path.Combine(_data, "PG_VERSION");
-            Directory.CreateDirectory(_data);
-            // Ownership can change when a backup is restored, and PostgreSQL refuses to start otherwise.
-            await Proc.RunAsync("chown", "-R", "postgres:postgres", _data);
-            await Proc.RunAsync("chmod", "700", _data);
-
             if (!File.Exists(versionFile))
             {
                 log.Write("Creating a new PostgreSQL database cluster.");
+                // Made next to its place, so one that is cut off halfway is never taken for a whole one.
+                var fresh = _data + ".new";
+                Folders.Remove(fresh);
+                Directory.CreateDirectory(fresh);
+                await Proc.RunAsync("chown", "postgres:postgres", fresh);
+                await Proc.RunAsync("chmod", "700", fresh);
                 await Proc.RunAsync(AsPostgres("initdb",
-                    ["-D", _data, "-E", "UTF8", "--locale=C.UTF-8", "--auth-local=peer", "--auth-host=scram-sha-256"]));
+                    ["-D", fresh, "-E", "UTF8", "--locale=C.UTF-8", "--auth-local=peer", "--auth-host=scram-sha-256"]));
+                if (Directory.Exists(_data)) Directory.Delete(_data); // only when it is empty
+                Directory.Move(fresh, _data);
             }
             else if (File.ReadAllText(versionFile).Trim() != Version)
             {
@@ -53,6 +57,16 @@ partial class Postgres(string root, SystemLog log)
                     $"The stored databases were created by PostgreSQL {File.ReadAllText(versionFile).Trim()}, " +
                     $"but this image ships PostgreSQL {Version}. They need a dump and restore to move across.");
             }
+
+            // Ownership can change when a backup is restored, and PostgreSQL refuses to start otherwise.
+            await Proc.RunAsync("chown", "-R", "postgres:postgres", _data);
+            await Proc.RunAsync("chmod", "700", _data);
+
+            // When the power goes just as PostgreSQL makes its lock files, they stay behind empty and it
+            // would refuse to start for good. No other server can be running here: this one starts first.
+            Folders.Remove(_run);
+            var pidFile = new FileInfo(Path.Combine(_data, "postmaster.pid"));
+            if (pidFile is { Exists: true, Length: 0 }) pidFile.Delete();
 
             // Who may log in is decided here and not in the data folder, so clusters from version 1,
             // which trusted every connection, follow the same rules.
@@ -83,6 +97,9 @@ partial class Postgres(string root, SystemLog log)
             };
             _server.OutputDataReceived += (_, e) => { if (e.Data is not null) log.Write("[postgres] " + e.Data); };
             _server.ErrorDataReceived += (_, e) => { if (e.Data is not null) log.Write("[postgres] " + e.Data); };
+            _server.EnableRaisingEvents = true;
+            _server.Exited += (gone, e) => { _ = ComeBackAsync(gone); };
+            if (_stopping) return;
             _server.Start();
             _server.BeginOutputReadLine();
             _server.BeginErrorReadLine();
@@ -107,8 +124,24 @@ partial class Postgres(string root, SystemLog log)
         }
     }
 
+    /// <summary>All apps with a database depend on this one server, so it is started again when it dies.</summary>
+    async Task ComeBackAsync(object? gone)
+    {
+        if (_stopping || State != "running" || !ReferenceEquals(gone, _server)) return;
+        State = "starting";
+        for (var attempt = 1; attempt <= 5; attempt++)
+        {
+            log.Write("PostgreSQL stopped by itself; starting it again.");
+            await Task.Delay(TimeSpan.FromSeconds(2 * attempt));
+            if (_stopping) return;
+            await StartAsync();
+            if (State == "running") return;
+        }
+    }
+
     public async Task StopAsync()
     {
+        _stopping = true;
         if (_server is null) return;
         try
         {

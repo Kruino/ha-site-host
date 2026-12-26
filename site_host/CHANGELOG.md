@@ -9,6 +9,7 @@
 - Several databases, each with a login of its own. Export, import and rename them, and put back a copy from before an import.
 - Look at tables in the panel: search, sort, change a value, add and delete rows.
 - New panel, also for phones.
+- PostgreSQL is started again when it stops by itself, and starts after a power cut that left its lock files empty.
 
 Your existing site, settings, database, previous version and Cloudflare tunnel are taken over as **Main site**. Make a Home Assistant backup first: going back to version 1 means restoring it.
 
