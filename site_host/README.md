@@ -1,10 +1,12 @@
 # Site Host
 
-Hosts an ASP.NET API + frontend website with a PostgreSQL database on your Home
-Assistant machine. Upload new versions from the **Site Host** panel; the
-previous version is kept so you can go back.
+Runs your websites, ASP.NET apps and PostgreSQL databases on your Home Assistant
+machine, each managed on its own from the **Site Host** panel.
 
-- Give the site a public address from the panel: it sets up a Cloudflare Tunnel for you.
-- The website is also served on port 8080 for your own tunnel or reverse proxy.
-- The upload panel is only reachable through Home Assistant, by administrators.
-- The site and its database are included in Home Assistant backups.
+- Put a site in a folder such as `example.com/luckywheel` or on an address of its own.
+- Upload a zip. The version before is kept, so you can go back.
+- Every app runs separately: one that crashes or is updated does not touch the others.
+- Make databases, and look at and change their rows in the panel.
+- Sites become public through a Cloudflare Tunnel that the panel sets up for you.
+- Only administrators can open the panel, and only through Home Assistant.
+- Everything is part of Home Assistant backups.

@@ -1,7 +1,7 @@
 name: "Site Host"
-version: "1.2.0"
+version: "2.0.0"
 slug: "site_host"
-description: "Host an ASP.NET API + frontend website with a PostgreSQL database. Upload new versions from the Home Assistant UI."
+description: "Host websites, ASP.NET apps and PostgreSQL databases, each managed on its own from the Home Assistant UI."
 url: "https://github.com/Kruino/ha-site-host"
 arch:
   - aarch64
@@ -17,17 +17,17 @@ panel_icon: "mdi:web"
 panel_title: "Site Host"
 panel_admin: true
 
-# The uploaded website. This is the port to point a Cloudflare tunnel at.
+# All hosted sites. This is the port to point your own tunnel or proxy at.
 ports:
   8080/tcp: 8080
 ports_description:
-  8080/tcp: "The hosted website (HTTP)"
+  8080/tcp: "The hosted sites (HTTP)"
 
-# /data (the uploaded site and the PostgreSQL database) is part of Home Assistant
+# /data (the uploaded sites and the PostgreSQL databases) is part of Home Assistant
 # backups. "cold" stops the app while a backup is taken, so the database files are
 # copied after a clean shutdown and never halfway through a write.
 backup: cold
-# Seconds allowed for PostgreSQL to shut down cleanly before the container is killed.
+# Seconds allowed for the sites and PostgreSQL to shut down cleanly before the container is killed.
 timeout: 60
 
 watchdog: "http://[HOST]:[PORT:8099]/health"
