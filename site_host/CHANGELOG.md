@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.2
+
+- Fixed: next to the Home Assistant sidebar, texts on the overview ran over each other and a site's page scrolled sideways.
+
 ## 2.0.1
 
 - Fixed: sites could not be reached under Home Assistant, because the program that takes in visitors did not start there.

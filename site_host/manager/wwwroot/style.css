@@ -86,7 +86,7 @@ input.name { border-bottom: 1px solid var(--brass); width: 14em; }
 .logbox { display: flex; flex-direction: column; min-height: 0; border-top: 1px solid var(--line); }
 .log { margin: 0; padding: 10px 14px 14px; font: 12px/1.5 var(--code); white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; height: 24rem; background: var(--rail); color: #c6d0cd; flex: 1; }
 @media (min-width: 1180px) {
-  .site { grid-template-columns: minmax(33rem, 1fr) minmax(24rem, .85fr); }
+  .site { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
   .logbox { border-top: 0; border-left: 1px solid var(--line); height: calc(100vh - 54px); position: sticky; top: 0; }
   .log { height: auto; }
 }
@@ -105,11 +105,12 @@ input.name { border-bottom: 1px solid var(--brass); width: 14em; }
 /* the map of addresses */
 .map { padding: 6px 22px 14px; max-width: 68rem; }
 .host { padding: 9px 0; border-bottom: 1px solid var(--line); }
-.spot { display: grid; grid-template-columns: minmax(12rem, 24rem) minmax(0, 1fr) auto; gap: 14px; align-items: baseline; padding: 2px 0; }
+.spot { display: grid; grid-template-columns: minmax(0, 24rem) minmax(6.5rem, 1fr) 6.75rem; gap: 14px; align-items: baseline; padding: 2px 0; }
 .host > .spot:first-child > :first-child { font-size: 16px; }
 .branch { position: relative; } .branch > :first-child { padding-left: 26px; }
 .branch::before { content: ""; position: absolute; left: 8px; top: -3px; height: calc(50% + 4px); width: 12px; border-left: 1px solid var(--strong); border-bottom: 1px solid var(--strong); }
 .branch:not(:last-child)::after { content: ""; position: absolute; left: 8px; top: 0; bottom: 0; border-left: 1px solid var(--strong); }
+.spot > .clip { white-space: normal; overflow-wrap: anywhere; }
 .spot .who { display: inline-flex; align-items: baseline; gap: 8px; }
 
 /* the contents of a database */
